@@ -1,0 +1,135 @@
+package sandboxproviders
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"unsafe"
+
+	"csgclaw/internal/agent"
+	"csgclaw/internal/config"
+	"csgclaw/internal/sandbox"
+	"csgclaw/internal/sandbox/boxlitecli"
+)
+
+func TestBoxLiteProviderFactoryUsesDefaultResolvedPath(t *testing.T) {
+	restore := stubBoxLiteAvailability(t, func(path string) (string, error) {
+		return path, nil
+	}, func(path string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	})
+	defer restore()
+
+	factory, ok := factories[config.BoxLiteProvider]
+	if !ok {
+		t.Fatalf("boxlite provider factory not registered")
+	}
+
+	provider, err := factory(config.SandboxConfig{
+		Provider:                 config.BoxLiteProvider,
+		DebianRegistriesOverride: []string{"registry.a"},
+	})
+	if err != nil {
+		t.Fatalf("factory() error = %v", err)
+	}
+
+	boxliteProvider, ok := provider.(boxlitecli.Provider)
+	if !ok {
+		t.Fatalf("provider = %T, want boxlitecli.Provider", provider)
+	}
+	if got, want := providerPath(t, boxliteProvider), boxlitecli.ResolvePath(""); got != want {
+		t.Fatalf("provider path = %q, want %q", got, want)
+	}
+	if got, want := provider.Name(), config.BoxLiteProvider; got != want {
+		t.Fatalf("provider.Name() = %q, want %q", got, want)
+	}
+}
+
+func TestBoxLiteProviderFactoryErrorsWhenBundledAndPATHFallbackAreUnavailable(t *testing.T) {
+	restore := stubBoxLiteAvailability(t, func(string) (string, error) {
+		return "", fmt.Errorf("not found")
+	}, func(path string) (os.FileInfo, error) {
+		return nil, os.ErrNotExist
+	})
+	defer restore()
+
+	factory, ok := factories[config.BoxLiteProvider]
+	if !ok {
+		t.Fatalf("boxlite provider factory not registered")
+	}
+
+	_, err := factory(config.SandboxConfig{Provider: config.BoxLiteProvider})
+	if err == nil {
+		t.Fatal("factory() error = nil, want actionable boxlite availability error")
+	}
+	for _, want := range []string{
+		`sandbox provider "boxlite" is configured`,
+		`no bundled boxlite binary was found`,
+		`"boxlite" is not available on PATH`,
+		`Switch [sandbox].provider to "docker"`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("factory() error = %q, want substring %q", err, want)
+		}
+	}
+}
+
+func TestBoxLiteProviderFactoryAcceptsBundledBinaryWithoutPATHLookup(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	bundled := filepath.Join(binDir, "boxlite")
+	if err := os.WriteFile(bundled, []byte(""), 0o755); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	restoreExe := boxlitecli.StubExecutablePathForTest(filepath.Join(binDir, "csgclaw"))
+	defer restoreExe()
+
+	restore := stubBoxLiteAvailability(t, func(string) (string, error) {
+		t.Fatal("lookPath() should not be called when bundled boxlite exists")
+		return "", nil
+	}, os.Stat)
+	defer restore()
+
+	factory, ok := factories[config.BoxLiteProvider]
+	if !ok {
+		t.Fatalf("boxlite provider factory not registered")
+	}
+	if _, err := factory(config.SandboxConfig{Provider: config.BoxLiteProvider}); err != nil {
+		t.Fatalf("factory() error = %v", err)
+	}
+}
+
+func sandboxProviderFromOption(t *testing.T, opt agent.ServiceOption) sandbox.Provider {
+	t.Helper()
+	svc := &agent.Service{}
+	if err := opt(svc); err != nil {
+		t.Fatalf("ServiceOption() error = %v", err)
+	}
+	field := reflect.ValueOf(svc).Elem().FieldByName("sandbox")
+	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Interface().(sandbox.Provider)
+}
+
+func providerPath(t *testing.T, provider boxlitecli.Provider) string {
+	t.Helper()
+	value := reflect.ValueOf(&provider).Elem().FieldByName("path")
+	return reflect.NewAt(value.Type(), unsafe.Pointer(value.UnsafeAddr())).Elem().String()
+}
+
+func stubBoxLiteAvailability(t *testing.T, look func(string) (string, error), stat func(string) (os.FileInfo, error)) func() {
+	t.Helper()
+	prevLookPath := lookPath
+	prevStatPath := statPath
+	lookPath = look
+	statPath = stat
+	return func() {
+		lookPath = prevLookPath
+		statPath = prevStatPath
+	}
+}

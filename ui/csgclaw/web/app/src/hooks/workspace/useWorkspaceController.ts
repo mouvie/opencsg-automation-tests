@@ -1,0 +1,330 @@
+import { useMemo } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { createTranslator } from "@/shared/i18n";
+import { paneFromLocation } from "@/models/routing";
+import { useWorkspaceUiStore } from "./workspaceUiStore";
+import { useWorkspaceData } from "./useWorkspaceData";
+import { useWorkspaceNavigation } from "./useWorkspaceNavigation";
+import { useWorkspaceShellController } from "./useWorkspaceShellController";
+import { useWorkspaceHubController } from "./useWorkspaceHubController";
+import { useUpgradeController } from "./useUpgradeController";
+import { useAgentController } from "./useAgentController";
+import { useConversationController } from "./useConversationController";
+import { useProfilePreviewController } from "./useProfilePreviewController";
+import { useTaskController } from "./useTaskController";
+import type { HubTemplate } from "@/models/hubWorkspace";
+import type { IMData, IMUser } from "@/models/conversations";
+
+function isBootstrapAdminUser(user: IMUser | null | undefined) {
+  return (
+    user?.id === "u-admin" ||
+    String(user?.handle ?? "").toLowerCase() === "admin" ||
+    String(user?.name ?? "").toLowerCase() === "admin"
+  );
+}
+
+function initialsForIdentity(name: string) {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return "ME";
+  }
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length > 1) {
+    return `${parts[0]?.[0] ?? ""}${parts[1]?.[0] ?? ""}`.toUpperCase();
+  }
+  return trimmed.slice(0, 2).toUpperCase();
+}
+
+function withLocalIdentity(data: IMData | null, fallbackName: string): IMData | null {
+  if (!data?.current_user_id) {
+    return data;
+  }
+
+  const currentUser = data.users.find((user) => user.id === data.current_user_id);
+  if (!currentUser) {
+    return data;
+  }
+
+  const displayName = isBootstrapAdminUser(currentUser) ? fallbackName : currentUser.name;
+  if (!displayName || displayName === currentUser.name) {
+    return data;
+  }
+
+  return {
+    ...data,
+    users: data.users.map((user) =>
+      user.id === data.current_user_id
+        ? {
+            ...user,
+            avatar: initialsForIdentity(displayName),
+            name: displayName,
+          }
+        : user,
+    ),
+  };
+}
+
+export function useWorkspaceController() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const locale = useWorkspaceUiStore((state) => state.locale);
+  const setLocale = useWorkspaceUiStore((state) => state.setLocale);
+  const theme = useWorkspaceUiStore((state) => state.theme);
+  const setTheme = useWorkspaceUiStore((state) => state.setTheme);
+  const showToolCalls = useWorkspaceUiStore((state) => state.showToolCalls);
+  const setShowToolCalls = useWorkspaceUiStore((state) => state.setShowToolCalls);
+  const isSidebarCollapsed = useWorkspaceUiStore((state) => state.isSidebarCollapsed);
+  const setIsSidebarCollapsed = useWorkspaceUiStore((state) => state.setIsSidebarCollapsed);
+  const collapsedWorkspaceGroups = useWorkspaceUiStore((state) => state.collapsedWorkspaceGroups);
+  const setCollapsedWorkspaceGroups = useWorkspaceUiStore((state) => state.setCollapsedWorkspaceGroups);
+  const activeConversationId = useWorkspaceUiStore((state) => state.activeConversationId);
+  const setActiveConversationId = useWorkspaceUiStore((state) => state.setActiveConversationId);
+  const workspaceTab = useWorkspaceUiStore((state) => state.workspaceTab);
+  const setWorkspaceTab = useWorkspaceUiStore((state) => state.setWorkspaceTab);
+  const {
+    bootstrapQuery,
+    agentsQuery,
+    hubTemplatesQuery,
+    data,
+    bootstrapConfig,
+    managerProfile,
+    agents,
+    agentsLoaded,
+    runtimeImages,
+    hubTemplates,
+    hubLoaded,
+    appVersion,
+    upgradeStatus,
+    setBootstrapData,
+    setAgentsData,
+    setManagerProfileData,
+    setUpgradeStatusData,
+    setAppVersionData,
+    refreshWorkspaceBootstrap,
+    refreshWorkspaceBootstrapConfig,
+    refreshWorkspaceUpgradeStatus,
+    refreshWorkspaceAppVersion,
+    refreshWorkspaceManagerProfile,
+    refreshWorkspaceAgents,
+    refreshWorkspaceHubTemplates,
+  } = useWorkspaceData();
+  const t = useMemo(() => createTranslator(locale), [locale]);
+  const displayData = useMemo(() => withLocalIdentity(data, t("localIdentityFallback")), [data, t]);
+  const activePane = useMemo(() => paneFromLocation(location.pathname), [location.pathname]);
+  const rooms = useMemo(() => displayData?.rooms ?? [], [displayData]);
+  const loadingError = bootstrapQuery.isError ? t("loadingFailed") : "";
+  const { navigatePane, selectConversation, selectAgent, selectComputer, selectHub, selectTasks } =
+    useWorkspaceNavigation({
+      location,
+      navigate,
+      dataReady: Boolean(displayData),
+      setActiveConversationId,
+      rooms,
+    });
+  const shell = useWorkspaceShellController({
+    activeConversationId,
+    activePane,
+    collapsedWorkspaceGroups,
+    isSidebarCollapsed,
+    locale,
+    navigatePane,
+    rooms,
+    selectComputer,
+    selectConversation,
+    selectHub,
+    selectTasks,
+    setCollapsedWorkspaceGroups,
+    setWorkspaceTab,
+    t,
+    theme,
+    workspaceTab,
+  });
+  const { hub, refreshHubTemplates } = useWorkspaceHubController({
+    hubLoaded,
+    hubTemplates,
+    hubTemplatesQuery,
+    refreshWorkspaceHubTemplates,
+    t,
+  });
+  const { setSelectedHubTemplateId } = hub;
+  const upgrade = useUpgradeController({
+    appVersion,
+    refreshWorkspaceAppVersion,
+    refreshWorkspaceUpgradeStatus,
+    setAppVersionData,
+    setUpgradeStatusData,
+    t,
+    upgradeStatus,
+  });
+  const agent = useAgentController({
+    activeConversationId,
+    activePane,
+    agents,
+    agentsLoaded,
+    agentsQuery,
+    bootstrapConfig,
+    data: displayData,
+    hubTemplates,
+    localRuntimeImages: runtimeImages,
+    locale,
+    managerProfile,
+    refreshHubTemplates,
+    refreshWorkspaceAgents,
+    refreshWorkspaceBootstrap,
+    refreshWorkspaceBootstrapConfig,
+    refreshWorkspaceManagerProfile,
+    rooms,
+    selectComputer,
+    selectConversation,
+    selectHub,
+    setAgentsData,
+    setManagerProfileData,
+    setSelectedHubTemplateId,
+    t,
+  });
+  const conversation = useConversationController({
+    activeConversationId,
+    activePane,
+    agents,
+    authBusyProvider: agent.cliproxyAuthBusy,
+    authStatuses: agent.cliproxyAuthStatuses,
+    data: displayData,
+    locale,
+    managerProfile,
+    managerProfileIncomplete: agent.managerProfileIncomplete,
+    messageActionBusy: agent.messageActionBusy,
+    messageActionError: agent.messageActionError,
+    navigatePane,
+    onMessageAction: agent.handleMessageAction,
+    onProviderLogin: agent.loginCLIProxyProvider,
+    onUpgradeStatusChange: upgrade.handleUpgradeStatusChange,
+    rooms,
+    selectComputer,
+    selectConversation,
+    setActiveConversationId,
+    setBootstrapData,
+    showToolCalls,
+    setShowToolCalls,
+    t,
+    theme,
+  });
+  const profilePreview = useProfilePreviewController({
+    agentActionBusy: agent.agentActionBusy,
+    agentItems: agent.agentItems,
+    closeConversationTools: conversation.closeConversationTools,
+    deletePreviewBot: agent.deletePreviewBot,
+    openAgentDirectMessage: agent.openAgentDirectMessage,
+    selectedConversation: conversation.selectedConversation,
+    selectAgent,
+    t,
+    usersById: conversation.usersById,
+  });
+  const task = useTaskController({
+    activePane,
+    t,
+    onSelectConversation: selectConversation,
+    onSelectTask: selectTasks,
+  });
+
+  function selectHubTemplate(item: HubTemplate | null | undefined) {
+    if (!item?.id) {
+      selectHub();
+      return;
+    }
+    setSelectedHubTemplateId(item.id);
+    selectHub();
+  }
+
+  if (!displayData) {
+    return {
+      ready: false,
+      loadingText: loadingError || t("loading"),
+    };
+  }
+
+  return {
+    ready: true,
+    loadingText: "",
+    shellClassName: shell.shellClassName,
+    mainPanelHasThread: Boolean(conversation.activeThreadRootID && conversation.selectedConversation),
+    activePane,
+    sidebarProps: {
+      isSidebarCollapsed,
+      onCollapseSidebar: () => setIsSidebarCollapsed(true),
+      onExpandSidebar: () => setIsSidebarCollapsed(false),
+      theme,
+      onThemeChange: setTheme,
+      locale,
+      onLocaleChange: setLocale,
+      t,
+      currentWorkspaceLabel: shell.currentWorkspaceLabel,
+      runningAgentCount: agent.runningAgentCount,
+      agentItems: agent.agentItems,
+      workerAgentItems: agent.workerAgentItems,
+      notificationAgentItems: agent.notificationAgentItems,
+      workspaceTab: shell.workspaceTab,
+      onWorkspaceTabChange: shell.selectWorkspaceTab,
+      taskCount: task.tasks.length,
+      roomCount: conversation.roomCount,
+      threadCount: conversation.threadCount,
+      channels: conversation.channels,
+      directMessages: conversation.directMessages,
+      threadGroups: conversation.threadGroups,
+      activePane,
+      activeThreadRootID: conversation.activeThreadRootID,
+      currentUserID: displayData.current_user_id,
+      usersById: conversation.usersById,
+      collapsedWorkspaceGroups,
+      showUpgradeControls: bootstrapConfig?.show_upgrade !== false,
+      onToggleWorkspaceGroup: shell.toggleWorkspaceGroup,
+      onCreateRoom: () => conversation.openCreateRoomModal(),
+      onCreateAgent: agent.openCreateAgentModal,
+      onCreateNotificationBot: agent.openCreateNotificationBotModal,
+      hub,
+      onSelectHubTemplate: selectHubTemplate,
+      onSelectHub: selectHub,
+      agentsError: agent.agentsDisplayError,
+      onSelectConversation: conversation.selectConversationAndCloseThread,
+      onSelectThread: conversation.openThreadInConversation,
+      onPreviewUser: profilePreview.openParticipantPreview,
+      onSelectAgent: selectAgent,
+      onPreviewAgent: profilePreview.openAgentPreview,
+      onSelectComputer: selectComputer,
+      appVersion,
+      upgradeStatus,
+      upgradeBusy: upgrade.upgradeBusy,
+      upgradePhase: upgrade.upgradePhase,
+      upgradeError: upgrade.upgradeError,
+      onOpenUpgrade: upgrade.openUpgradeModal,
+    },
+    hubViewProps: {
+      t,
+      locale,
+      hub,
+      onCreateFromTemplate: agent.openCreateAgentModal,
+    },
+    agentViewProps: {
+      ...agent.agentViewProps,
+      activeRoom: conversation.activeChannel,
+    },
+    computerViewProps: {
+      ...agent.computerViewProps,
+      channels: conversation.channels,
+      directMessages: conversation.directMessages,
+      onSelectAgent: selectAgent,
+    },
+    conversationViewProps: {
+      ...conversation.conversationViewProps,
+      agents: agent.agentItems,
+      onPreviewUser: profilePreview.openParticipantPreview,
+    },
+    taskViewProps: task.taskViewProps,
+    profilePreviewProps: profilePreview.profilePreviewProps,
+    createRoomModalProps: conversation.createRoomModalProps,
+    inviteMembersModalProps: conversation.inviteMembersModalProps,
+    upgradeModalProps: upgrade.upgradeModalProps,
+    agentProfileModalProps: agent.agentProfileModalProps,
+    managerRebuildModalProps: agent.managerRebuildModalProps,
+    managerProfileSetupModalProps: agent.managerProfileSetupModalProps,
+  };
+}

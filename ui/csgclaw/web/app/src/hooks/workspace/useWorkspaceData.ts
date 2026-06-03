@@ -1,0 +1,193 @@
+import { useCallback } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { fetchAgents, fetchManagerProfile } from "@/api/agents";
+import type { FetchAgentsOptions } from "@/api/agents";
+import type { FetchVersionOptions } from "@/api/app";
+import {
+  fetchWorkspaceAppVersion,
+  fetchWorkspaceBootstrapConfig,
+  fetchWorkspaceBootstrapData,
+  fetchWorkspaceUpgradeStatus,
+  useWorkspaceAgentsQuery,
+  useWorkspaceAppVersionQuery,
+  useWorkspaceBootstrapConfigQuery,
+  useWorkspaceBootstrapQuery,
+  useWorkspaceHubTemplatesQuery,
+  useWorkspaceManagerProfileQuery,
+  useWorkspaceRuntimeImagesQuery,
+  useWorkspaceUpgradeStatusQuery,
+  workspaceQueryKeys,
+} from "./workspaceQueries";
+import { fetchHubTemplates } from "@/api/hub";
+import type { AgentLike, AgentProfileLike } from "@/models/agents";
+import type { IMData } from "@/models/conversations";
+import type { HubTemplate } from "@/models/hubWorkspace";
+import type { UpgradeStatus } from "@/models/upgradeStatus";
+import type { WorkspaceQueryData } from "./types";
+
+export function useWorkspaceData() {
+  const queryClient = useQueryClient();
+  const bootstrapQuery = useWorkspaceBootstrapQuery();
+  const bootstrapConfigQuery = useWorkspaceBootstrapConfigQuery();
+  const managerProfileQuery = useWorkspaceManagerProfileQuery();
+  const agentsQuery = useWorkspaceAgentsQuery();
+  const runtimeImagesQuery = useWorkspaceRuntimeImagesQuery();
+  const hubTemplatesQuery = useWorkspaceHubTemplatesQuery();
+  const appVersionQuery = useWorkspaceAppVersionQuery();
+  const upgradeStatusQuery = useWorkspaceUpgradeStatusQuery();
+
+  const setBootstrapData = useCallback(
+    (value: WorkspaceQueryData<IMData | null>) => {
+      queryClient.setQueryData<IMData | null>(workspaceQueryKeys.bootstrap(), (current) =>
+        typeof value === "function" ? value(current ?? null) : value,
+      );
+    },
+    [queryClient],
+  );
+
+  const setManagerProfileData = useCallback(
+    (value: WorkspaceQueryData<AgentProfileLike | null>) => {
+      queryClient.setQueryData<AgentProfileLike | null>(workspaceQueryKeys.managerProfile(), (current) =>
+        typeof value === "function" ? value(current ?? null) : value,
+      );
+    },
+    [queryClient],
+  );
+
+  const setAgentsData = useCallback(
+    (value: WorkspaceQueryData<AgentLike[]>) => {
+      queryClient.setQueryData<AgentLike[]>(workspaceQueryKeys.agents(), (current) =>
+        typeof value === "function" ? value(current ?? []) : value,
+      );
+    },
+    [queryClient],
+  );
+
+  const setHubTemplatesData = useCallback(
+    (value: WorkspaceQueryData<HubTemplate[]>) => {
+      queryClient.setQueryData<HubTemplate[]>(workspaceQueryKeys.hubTemplates(), (current) =>
+        typeof value === "function" ? value(current ?? []) : value,
+      );
+    },
+    [queryClient],
+  );
+
+  const setAppVersionData = useCallback(
+    (value: WorkspaceQueryData<string>) => {
+      queryClient.setQueryData<string>(workspaceQueryKeys.appVersion(), (current) =>
+        typeof value === "function" ? value(current ?? "dev") : value,
+      );
+    },
+    [queryClient],
+  );
+
+  const setUpgradeStatusData = useCallback(
+    (value: WorkspaceQueryData<UpgradeStatus | null>) => {
+      queryClient.setQueryData<UpgradeStatus | null>(workspaceQueryKeys.upgradeStatus(), (current) =>
+        typeof value === "function" ? value(current ?? null) : value,
+      );
+    },
+    [queryClient],
+  );
+
+  const refreshWorkspaceBootstrap = useCallback(async () => {
+    try {
+      const normalized = await fetchWorkspaceBootstrapData();
+      setBootstrapData(normalized);
+      return normalized;
+    } catch (_) {
+      return null;
+    }
+  }, [setBootstrapData]);
+
+  const refreshWorkspaceBootstrapConfig = useCallback(async () => {
+    try {
+      const normalized = await fetchWorkspaceBootstrapConfig();
+      queryClient.setQueryData(workspaceQueryKeys.bootstrapConfig(), normalized);
+      return normalized;
+    } catch (_) {
+      return null;
+    }
+  }, [queryClient]);
+
+  const refreshWorkspaceUpgradeStatus = useCallback(async () => {
+    try {
+      const payload = await fetchWorkspaceUpgradeStatus();
+      setUpgradeStatusData(payload);
+      return payload;
+    } catch (_) {
+      setUpgradeStatusData(null);
+      return null;
+    }
+  }, [setUpgradeStatusData]);
+
+  const refreshWorkspaceAppVersion = useCallback(
+    async (options: FetchVersionOptions = {}) => {
+      const version = await fetchWorkspaceAppVersion(options);
+      setAppVersionData(version);
+      return version;
+    },
+    [setAppVersionData],
+  );
+
+  const refreshWorkspaceManagerProfile = useCallback(async () => {
+    try {
+      const profile = await fetchManagerProfile();
+      setManagerProfileData(profile);
+      return profile;
+    } catch (_) {
+      return null;
+    }
+  }, [setManagerProfileData]);
+
+  const refreshWorkspaceAgents = useCallback(
+    async (options: FetchAgentsOptions = {}) => {
+      const agents = await fetchAgents(options);
+      setAgentsData(agents);
+      return agents;
+    },
+    [setAgentsData],
+  );
+
+  const refreshWorkspaceHubTemplates = useCallback(async () => {
+    const payload = await fetchHubTemplates();
+    const templates = Array.isArray(payload) ? payload : [];
+    setHubTemplatesData(templates);
+    return templates;
+  }, [setHubTemplatesData]);
+
+  return {
+    queryClient,
+    bootstrapQuery,
+    bootstrapConfigQuery,
+    managerProfileQuery,
+    agentsQuery,
+    hubTemplatesQuery,
+    runtimeImagesQuery,
+    appVersionQuery,
+    upgradeStatusQuery,
+    data: bootstrapQuery.data ?? null,
+    bootstrapConfig: bootstrapConfigQuery.data ?? null,
+    managerProfile: managerProfileQuery.data ?? null,
+    agents: agentsQuery.data ?? [],
+    agentsLoaded: agentsQuery.isFetched,
+    hubTemplates: hubTemplatesQuery.data ?? [],
+    runtimeImages: runtimeImagesQuery.data ?? [],
+    hubLoaded: hubTemplatesQuery.isFetched,
+    appVersion: appVersionQuery.data ?? "dev",
+    upgradeStatus: upgradeStatusQuery.data ?? null,
+    setBootstrapData,
+    setManagerProfileData,
+    setAgentsData,
+    setHubTemplatesData,
+    setAppVersionData,
+    setUpgradeStatusData,
+    refreshWorkspaceBootstrap,
+    refreshWorkspaceBootstrapConfig,
+    refreshWorkspaceUpgradeStatus,
+    refreshWorkspaceAppVersion,
+    refreshWorkspaceManagerProfile,
+    refreshWorkspaceAgents,
+    refreshWorkspaceHubTemplates,
+  };
+}

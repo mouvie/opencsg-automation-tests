@@ -1,0 +1,810 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/opencsgs/csghub-lite/internal/cloud"
+	"github.com/opencsgs/csghub-lite/internal/config"
+	"github.com/opencsgs/csghub-lite/internal/inference"
+	"github.com/opencsgs/csghub-lite/internal/model"
+	"github.com/opencsgs/csghub-lite/pkg/api"
+)
+
+type fakeChatCompletionEngine struct {
+	resp    api.OpenAIChatResponse
+	lastReq map[string]interface{}
+}
+
+func (e *fakeChatCompletionEngine) Generate(context.Context, string, inference.Options, inference.TokenCallback) (string, error) {
+	return "", nil
+}
+
+func (e *fakeChatCompletionEngine) Chat(context.Context, []inference.Message, inference.Options, inference.TokenCallback) (string, error) {
+	return "", nil
+}
+
+func (e *fakeChatCompletionEngine) Close() error { return nil }
+
+func (e *fakeChatCompletionEngine) ModelName() string { return "test/model" }
+
+func (e *fakeChatCompletionEngine) ChatCompletion(_ context.Context, reqBody map[string]interface{}) (*http.Response, error) {
+	e.lastReq = reqBody
+	data, err := json.Marshal(e.resp)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader(data)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+type fakeEmbeddingsEngine struct {
+	resp    api.OpenAIEmbeddingsResponse
+	lastReq map[string]interface{}
+}
+
+func (e *fakeEmbeddingsEngine) Generate(context.Context, string, inference.Options, inference.TokenCallback) (string, error) {
+	return "", nil
+}
+
+func (e *fakeEmbeddingsEngine) Chat(context.Context, []inference.Message, inference.Options, inference.TokenCallback) (string, error) {
+	return "", nil
+}
+
+func (e *fakeEmbeddingsEngine) Close() error { return nil }
+
+func (e *fakeEmbeddingsEngine) ModelName() string { return "BAAI/bge-m3" }
+
+func (e *fakeEmbeddingsEngine) Embeddings(_ context.Context, reqBody map[string]interface{}) (*http.Response, error) {
+	e.lastReq = reqBody
+	data, err := json.Marshal(e.resp)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader(data)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+func newCloudOpenAIAPIServer(t *testing.T, expectedToken string) *httptest.Server {
+	t.Helper()
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data": []map[string]any{
+					{
+						"id":           "cloud/model",
+						"object":       "model",
+						"created":      456,
+						"owned_by":     "opencsg",
+						"task":         "text-generation",
+						"display_name": "Cloud Model",
+						"public":       true,
+					},
+				},
+			})
+		case "/v1/chat/completions":
+			if expectedToken != "" {
+				if got := r.Header.Get("Authorization"); got != "Bearer "+expectedToken {
+					t.Fatalf("Authorization = %q, want %q", got, "Bearer "+expectedToken)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.OpenAIChatResponse{
+				ID:      "chatcmpl-cloud",
+				Object:  "chat.completion",
+				Created: 789,
+				Model:   "cloud/model",
+				Choices: []api.OpenAIChoice{{
+					Index: 0,
+					Message: &api.Message{
+						Role:    "assistant",
+						Content: "cloud reply",
+					},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestNormalizeOpenAIToolResponseFromJSONText(t *testing.T) {
+	tools := []api.Tool{{
+		Type: "function",
+		Function: api.ToolFunction{
+			Name:       "get_weather",
+			Parameters: map[string]interface{}{"type": "object", "required": []interface{}{"city"}},
+		},
+	}}
+	resp := api.OpenAIChatResponse{
+		Choices: []api.OpenAIChoice{{
+			Message: &api.Message{
+				Role:    "assistant",
+				Content: "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Beijing\"}}",
+			},
+		}},
+	}
+
+	got := normalizeOpenAIToolResponse(resp, tools)
+	if got.Choices[0].Message == nil || len(got.Choices[0].Message.ToolCalls) != 1 {
+		t.Fatalf("expected synthesized tool call, got %#v", got.Choices[0].Message)
+	}
+	call := got.Choices[0].Message.ToolCalls[0]
+	if call.Function.Name != "get_weather" {
+		t.Fatalf("unexpected tool name: %#v", call.Function.Name)
+	}
+	if call.Function.Arguments != "{\"city\":\"Beijing\"}" {
+		t.Fatalf("unexpected arguments payload: %#v", call.Function.Arguments)
+	}
+	if got.Choices[0].Message.Content != nil {
+		t.Fatalf("expected response content to be cleared, got %#v", got.Choices[0].Message.Content)
+	}
+	if got.Choices[0].FinishReason == nil || *got.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("unexpected finish reason: %#v", got.Choices[0].FinishReason)
+	}
+}
+
+func TestNormalizeOpenAIToolResponseFromBareToolName(t *testing.T) {
+	tools := []api.Tool{{
+		Type: "function",
+		Function: api.ToolFunction{
+			Name:       "get_time",
+			Parameters: map[string]interface{}{"type": "object", "properties": map[string]interface{}{}},
+		},
+	}}
+	resp := api.OpenAIChatResponse{
+		Choices: []api.OpenAIChoice{{
+			Message: &api.Message{
+				Role:    "assistant",
+				Content: "get_time",
+			},
+		}},
+	}
+
+	got := normalizeOpenAIToolResponse(resp, tools)
+	if got.Choices[0].Message == nil || len(got.Choices[0].Message.ToolCalls) != 1 {
+		t.Fatalf("expected synthesized tool call, got %#v", got.Choices[0].Message)
+	}
+	call := got.Choices[0].Message.ToolCalls[0]
+	if call.Function.Name != "get_time" {
+		t.Fatalf("unexpected tool name: %#v", call.Function.Name)
+	}
+	if call.Function.Arguments != "{}" {
+		t.Fatalf("unexpected arguments payload: %#v", call.Function.Arguments)
+	}
+}
+
+func TestHandleOpenAIEmbeddingsProxiesLocalEmbeddingEngine(t *testing.T) {
+	engine := &fakeEmbeddingsEngine{
+		resp: api.OpenAIEmbeddingsResponse{
+			Object: "list",
+			Model:  "BAAI/bge-m3",
+			Data: []api.OpenAIEmbeddingObject{{
+				Object:    "embedding",
+				Embedding: []float64{0.1, 0.2, 0.3},
+				Index:     0,
+			}},
+			Usage: api.OpenAIUsage{PromptTokens: 3, TotalTokens: 3},
+		},
+	}
+	cfg := &config.Config{ModelDir: t.TempDir()}
+	s := New(cfg, "test")
+	s.engines[engineCacheKey("BAAI/bge-m3", engineModeEmbed)] = &managedEngine{
+		engine:    engine,
+		lastUsed:  time.Now(),
+		keepAlive: DefaultKeepAlive,
+	}
+
+	body := `{"model":"BAAI/bge-m3","input":["hello","world"],"encoding_format":"float","source":"local"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleOpenAIEmbeddings(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+	var resp api.OpenAIEmbeddingsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Data) != 1 {
+		t.Fatalf("unexpected embeddings response: %#v", resp)
+	}
+	embedding, ok := resp.Data[0].Embedding.([]interface{})
+	if !ok || len(embedding) != 3 {
+		t.Fatalf("unexpected embeddings response: %#v", resp)
+	}
+	if engine.lastReq["model"] != "BAAI/bge-m3" {
+		t.Fatalf("model was not forwarded: %#v", engine.lastReq["model"])
+	}
+	if engine.lastReq["encoding_format"] != "float" {
+		t.Fatalf("encoding_format was not preserved: %#v", engine.lastReq["encoding_format"])
+	}
+	if _, ok := engine.lastReq["source"]; ok {
+		t.Fatalf("source should not be forwarded upstream: %#v", engine.lastReq)
+	}
+}
+
+func TestHandleChatWithEmbeddingModelReturnsEmbeddingJSON(t *testing.T) {
+	engine := &fakeEmbeddingsEngine{
+		resp: api.OpenAIEmbeddingsResponse{
+			Object: "list",
+			Model:  "BAAI/bge-m3",
+			Data: []api.OpenAIEmbeddingObject{{
+				Object:    "embedding",
+				Embedding: []float64{0.1, 0.2},
+				Index:     0,
+			}},
+			Usage: api.OpenAIUsage{PromptTokens: 2, TotalTokens: 2},
+		},
+	}
+	cfg := &config.Config{ModelDir: t.TempDir()}
+	if err := model.SaveManifest(cfg.ModelDir, &model.LocalModel{
+		Namespace:   "BAAI",
+		Name:        "bge-m3",
+		Format:      model.FormatPyTorch,
+		Files:       []string{"pytorch_model.bin"},
+		PipelineTag: "feature-extraction",
+	}); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	s := New(cfg, "test")
+	s.engines[engineCacheKey("BAAI/bge-m3", engineModeEmbed)] = &managedEngine{
+		engine:    engine,
+		lastUsed:  time.Now(),
+		keepAlive: DefaultKeepAlive,
+	}
+
+	body := `{"model":"BAAI/bge-m3","source":"local","messages":[{"role":"user","content":"hello world"}],"stream":true,"web_search":{"enabled":true}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("X-CSGHUB-Stream", "sse")
+	w := httptest.NewRecorder()
+
+	s.handleChat(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+	respBody := w.Body.String()
+	if strings.Contains(respBody, "searching") || strings.Contains(respBody, "search_results") || strings.Contains(respBody, "search_route") {
+		t.Fatalf("embedding chat should not emit search events: %s", respBody)
+	}
+	if !strings.Contains(respBody, "embedding") || !strings.Contains(respBody, "0.1") {
+		t.Fatalf("embedding chat response missing vector JSON: %s", respBody)
+	}
+	if engine.lastReq["input"] != "hello world" {
+		t.Fatalf("embedding input = %#v, want hello world", engine.lastReq["input"])
+	}
+}
+
+func TestHandleOpenAIChatCompletionsWithToolsSynthesizesToolCalls(t *testing.T) {
+	engine := &fakeChatCompletionEngine{
+		resp: api.OpenAIChatResponse{
+			ID:      "chatcmpl-test",
+			Object:  "chat.completion",
+			Created: 123,
+			Model:   "test/model",
+			Choices: []api.OpenAIChoice{{
+				Index: 0,
+				Message: &api.Message{
+					Role:    "assistant",
+					Content: "get_time",
+				},
+			}},
+		},
+	}
+	cfg := &config.Config{ModelDir: t.TempDir()}
+	if err := model.SaveManifest(cfg.ModelDir, &model.LocalModel{
+		Namespace:    "test",
+		Name:         "model",
+		Format:       model.FormatGGUF,
+		Size:         1,
+		Files:        []string{"model.gguf", "config.json"},
+		DownloadedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("save model manifest: %v", err)
+	}
+	modelDir := filepath.Join(cfg.ModelDir, "test", "model")
+	if err := os.MkdirAll(modelDir, 0o755); err != nil {
+		t.Fatalf("mkdir model dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "config.json"), []byte(`{"max_position_embeddings":40960}`), 0o644); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	s := New(cfg, "test")
+	s.engines["test/model"] = &managedEngine{engine: engine, numCtx: 16384, numParallel: 4}
+
+	body := `{
+	  "model": "test/model",
+	  "messages": [{"role":"user","content":"Call get_time if a tool is available."}],
+	  "tools": [{
+	    "type":"function",
+	    "function":{
+	      "name":"get_time",
+	      "description":"Get current time",
+	      "parameters":{"type":"object","properties":{}}
+	    }
+	  }],
+	  "tool_choice":"auto",
+	  "parallel_tool_calls": false,
+	  "stream": false
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleOpenAIChatCompletions(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp api.OpenAIChatResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].Message == nil {
+		t.Fatalf("unexpected choices payload: %#v", resp.Choices)
+	}
+	if len(resp.Choices[0].Message.ToolCalls) != 1 {
+		t.Fatalf("expected one tool call, got %#v", resp.Choices[0].Message.ToolCalls)
+	}
+	if resp.Choices[0].Message.ToolCalls[0].Function.Name != "get_time" {
+		t.Fatalf("unexpected tool call: %#v", resp.Choices[0].Message.ToolCalls[0])
+	}
+	if resp.Choices[0].FinishReason == nil || *resp.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("unexpected finish reason: %#v", resp.Choices[0].FinishReason)
+	}
+
+	if engine.lastReq["tool_choice"] != "auto" {
+		t.Fatalf("tool_choice was not forwarded: %#v", engine.lastReq["tool_choice"])
+	}
+	if engine.lastReq["parallel_tool_calls"] != false {
+		t.Fatalf("parallel_tool_calls was not forwarded: %#v", engine.lastReq["parallel_tool_calls"])
+	}
+	if engine.lastReq["stream"] != false {
+		t.Fatalf("expected upstream tool request to disable streaming, got %#v", engine.lastReq["stream"])
+	}
+	tools, ok := engine.lastReq["tools"].([]api.Tool)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("expected forwarded tools, got %#v", engine.lastReq["tools"])
+	}
+}
+
+func TestHandleOpenAIModelsUsesCsghubOwner(t *testing.T) {
+	cfg := &config.Config{ModelDir: t.TempDir()}
+	if err := model.SaveManifest(cfg.ModelDir, &model.LocalModel{
+		Namespace:    "Qwen",
+		Name:         "Qwen3.5-2B",
+		Format:       model.FormatGGUF,
+		Size:         4_000_000_000,
+		Files:        []string{"model.gguf"},
+		DownloadedAt: time.Unix(123, 0),
+	}); err != nil {
+		t.Fatalf("save model manifest: %v", err)
+	}
+
+	s := &Server{
+		cfg:     cfg,
+		manager: model.NewManager(cfg),
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	w := httptest.NewRecorder()
+
+	s.handleOpenAIModels(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp api.OpenAIModelList
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Data) != 1 {
+		t.Fatalf("expected one model, got %#v", resp.Data)
+	}
+	if resp.Data[0].ID != "Qwen3.5-2B" {
+		t.Fatalf("unexpected model id: %#v", resp.Data[0].ID)
+	}
+	if resp.Data[0].OwnedBy != "csghub" {
+		t.Fatalf("unexpected owner: %#v", resp.Data[0].OwnedBy)
+	}
+}
+
+func TestHandleOpenAIModelsIncludesCloudModels(t *testing.T) {
+	cfg := &config.Config{ModelDir: t.TempDir(), Token: "test-token"}
+	if err := model.SaveManifest(cfg.ModelDir, &model.LocalModel{
+		Namespace:    "Qwen",
+		Name:         "Qwen3.5-2B",
+		Format:       model.FormatGGUF,
+		Size:         4_000_000_000,
+		Files:        []string{"model.gguf"},
+		DownloadedAt: time.Unix(123, 0),
+	}); err != nil {
+		t.Fatalf("save model manifest: %v", err)
+	}
+
+	apiServer := newCloudOpenAIAPIServer(t, "test-token")
+	defer apiServer.Close()
+
+	s := &Server{
+		cfg:     cfg,
+		manager: model.NewManager(cfg),
+		cloud:   cloud.NewService(apiServer.URL),
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	w := httptest.NewRecorder()
+
+	s.handleOpenAIModels(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp api.OpenAIModelList
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Data) != 2 {
+		t.Fatalf("expected two models, got %#v", resp.Data)
+	}
+	if resp.Data[0].ID != "Qwen3.5-2B" {
+		t.Fatalf("first model id = %q, want local model", resp.Data[0].ID)
+	}
+	if resp.Data[1].ID != "cloud/model" {
+		t.Fatalf("second model id = %q, want cloud/model", resp.Data[1].ID)
+	}
+}
+
+func TestHandleModelsAnthropicFormatIncludesCloudModels(t *testing.T) {
+	cfg := &config.Config{ModelDir: t.TempDir(), Token: "test-token"}
+	if err := model.SaveManifest(cfg.ModelDir, &model.LocalModel{
+		Namespace:    "Qwen",
+		Name:         "Qwen3.5-2B",
+		Format:       model.FormatGGUF,
+		Size:         4_000_000_000,
+		Files:        []string{"model.gguf"},
+		DownloadedAt: time.Unix(123, 0),
+	}); err != nil {
+		t.Fatalf("save model manifest: %v", err)
+	}
+	modelDir := filepath.Join(cfg.ModelDir, "Qwen", "Qwen3.5-2B")
+	if err := os.MkdirAll(modelDir, 0o755); err != nil {
+		t.Fatalf("mkdir model dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "config.json"), []byte(`{"max_position_embeddings":65536}`), 0o644); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	apiServer := newCloudOpenAIAPIServer(t, "test-token")
+	defer apiServer.Close()
+
+	s := &Server{
+		cfg:     cfg,
+		manager: model.NewManager(cfg),
+		cloud:   cloud.NewService(apiServer.URL),
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	w := httptest.NewRecorder()
+
+	s.handleModels(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp api.AnthropicModelListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Data) != 2 {
+		t.Fatalf("expected two models, got %#v", resp.Data)
+	}
+	if resp.Data[0].ID != "Qwen3.5-2B" {
+		t.Fatalf("first model id = %q, want local model", resp.Data[0].ID)
+	}
+	if resp.Data[1].ID != "cloud/model" {
+		t.Fatalf("second model id = %q, want cloud/model", resp.Data[1].ID)
+	}
+	if resp.Data[1].Type != "model" {
+		t.Fatalf("cloud model type = %q, want model", resp.Data[1].Type)
+	}
+	if resp.Data[0].MaxInputTokens != defaultAnthropicMaxInputTokens {
+		t.Fatalf("local max_input_tokens = %d, want %d", resp.Data[0].MaxInputTokens, defaultAnthropicMaxInputTokens)
+	}
+	if resp.FirstID != "Qwen3.5-2B" || resp.LastID != "cloud/model" {
+		t.Fatalf("unexpected pagination metadata: %#v", resp)
+	}
+}
+
+func TestHandleModelsAnthropicFormatUsesCloudTokenLimits(t *testing.T) {
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data": []map[string]any{
+					{
+						"id":           "provider/model",
+						"task":         "text-generation",
+						"display_name": "Provider Model",
+						"metadata": map[string]any{
+							"contextWindow":   262144,
+							"maxOutputTokens": 12288,
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiServer.Close()
+
+	cfg := &config.Config{ModelDir: t.TempDir()}
+	s := New(cfg, "test")
+	s.cloud = cloud.NewService(apiServer.URL)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	w := httptest.NewRecorder()
+
+	s.handleModels(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp api.AnthropicModelListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Data) != 1 {
+		t.Fatalf("expected one model, got %#v", resp.Data)
+	}
+	if resp.Data[0].ID != "provider/model" {
+		t.Fatalf("model id = %q, want provider/model", resp.Data[0].ID)
+	}
+	if resp.Data[0].MaxInputTokens != 262144 {
+		t.Fatalf("max_input_tokens = %d, want 262144", resp.Data[0].MaxInputTokens)
+	}
+	if resp.Data[0].MaxTokens != 12288 {
+		t.Fatalf("max_tokens = %d, want 12288", resp.Data[0].MaxTokens)
+	}
+}
+
+func TestHandleModelsAnthropicFormatUsesLoadedContextWhenLarger(t *testing.T) {
+	cfg := &config.Config{ModelDir: t.TempDir()}
+	if err := model.SaveManifest(cfg.ModelDir, &model.LocalModel{
+		Namespace:    "MiniMaxAI",
+		Name:         "MiniMax-M2.5",
+		Format:       model.FormatGGUF,
+		Size:         4_000_000_000,
+		Files:        []string{"model.gguf", "config.json"},
+		DownloadedAt: time.Unix(123, 0),
+	}); err != nil {
+		t.Fatalf("save model manifest: %v", err)
+	}
+	modelDir := filepath.Join(cfg.ModelDir, "MiniMaxAI", "MiniMax-M2.5")
+	if err := os.MkdirAll(modelDir, 0o755); err != nil {
+		t.Fatalf("mkdir model dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "config.json"), []byte(`{"max_position_embeddings":196608}`), 0o644); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	s := New(cfg, "test")
+	s.engines["MiniMaxAI/MiniMax-M2.5"] = &managedEngine{
+		engine:      &fakeChatCompletionEngine{},
+		numCtx:      160000,
+		numParallel: 4,
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	w := httptest.NewRecorder()
+
+	s.handleModels(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status code: %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp api.AnthropicModelListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	var target *api.AnthropicModelInfo
+	for i := range resp.Data {
+		if resp.Data[i].ID == "MiniMax-M2.5" {
+			target = &resp.Data[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatalf("MiniMax model not found in %#v", resp.Data)
+	}
+	if target.MaxInputTokens != 160000 {
+		t.Fatalf("local max_input_tokens = %d, want 160000", target.MaxInputTokens)
+	}
+}
+
+func TestHandleAnthropicMessagesSupportsCloudModels(t *testing.T) {
+	cfg := &config.Config{ModelDir: t.TempDir(), OpenCSGAPIKey: "test-token"}
+	apiServer := newCloudOpenAIAPIServer(t, "test-token")
+	defer apiServer.Close()
+
+	s := New(cfg, "test")
+	s.cloud = cloud.NewService(apiServer.URL)
+
+	body := `{"model":"cloud/model","messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	w := httptest.NewRecorder()
+
+	s.handleAnthropicMessages(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d body=%s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	var resp api.AnthropicMessageResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Model != "cloud/model" {
+		t.Fatalf("model = %q, want cloud/model", resp.Model)
+	}
+	if len(resp.Content) != 1 || resp.Content[0].Text != "cloud reply" {
+		t.Fatalf("unexpected content: %#v", resp.Content)
+	}
+}
+
+func TestHandleOpenAIChatCompletionsCloudStreamPreservesReasoningContent(t *testing.T) {
+	cfg := &config.Config{ModelDir: t.TempDir(), OpenCSGAPIKey: "test-token"}
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"deepseek-v4-pro","object":"model","created":456,"owned_by":"opencsg"}]}`))
+		case "/v1/chat/completions":
+			if got := r.Header.Get("Accept"); got != "text/event-stream" {
+				t.Fatalf("Accept = %q, want text/event-stream", got)
+			}
+			var body map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode upstream request: %v", err)
+			}
+			if body["stream"] != true {
+				t.Fatalf("stream = %#v, want true", body["stream"])
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiServer.Close()
+
+	s := New(cfg, "test")
+	s.cloud = cloud.NewService(apiServer.URL)
+
+	body := `{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleOpenAIChatCompletions(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d body=%s", w.Code, http.StatusOK, w.Body.String())
+	}
+	respBody := w.Body.String()
+	if !strings.Contains(respBody, `"reasoning_content":"think"`) {
+		t.Fatalf("stream body missing reasoning_content: %s", respBody)
+	}
+	if strings.Contains(respBody, "<think>") {
+		t.Fatalf("stream body converted reasoning to think tags: %s", respBody)
+	}
+}
+
+func TestHandleOpenAIChatCompletionsCloudWithoutTokenReturnsUnauthorized(t *testing.T) {
+	s := newTestServer(t)
+	apiServer := newCloudOpenAIAPIServer(t, "")
+	defer apiServer.Close()
+	s.cloud = cloud.NewService(apiServer.URL)
+
+	body := `{"model":"cloud/model","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleOpenAIChatCompletions(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d body=%s", w.Code, http.StatusUnauthorized, w.Body.String())
+	}
+
+	var resp struct {
+		ErrorCode int `json:"errorCode"`
+		Error     struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Error.Type != "authentication_error" {
+		t.Fatalf("error type = %q, want authentication_error", resp.Error.Type)
+	}
+	if resp.ErrorCode != http.StatusUnauthorized {
+		t.Fatalf("errorCode = %d, want %d", resp.ErrorCode, http.StatusUnauthorized)
+	}
+	if !strings.Contains(resp.Error.Message, "Cloud login required") {
+		t.Fatalf("error message = %q, want Cloud login required", resp.Error.Message)
+	}
+}
+
+func TestHandleOpenAIResponsesCloudWithoutTokenReturnsUnauthorized(t *testing.T) {
+	s := newTestServer(t)
+	apiServer := newCloudOpenAIAPIServer(t, "")
+	defer apiServer.Close()
+	s.cloud = cloud.NewService(apiServer.URL)
+
+	body := `{"model":"cloud/model","input":"hello"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleOpenAIResponses(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d body=%s", w.Code, http.StatusUnauthorized, w.Body.String())
+	}
+
+	var resp struct {
+		ErrorCode int `json:"errorCode"`
+		Error     struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Error.Type != "authentication_error" {
+		t.Fatalf("error type = %q, want authentication_error", resp.Error.Type)
+	}
+	if resp.ErrorCode != http.StatusUnauthorized {
+		t.Fatalf("errorCode = %d, want %d", resp.ErrorCode, http.StatusUnauthorized)
+	}
+	if !strings.Contains(resp.Error.Message, "Cloud login required") {
+		t.Fatalf("error message = %q, want Cloud login required", resp.Error.Message)
+	}
+}

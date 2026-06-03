@@ -1,0 +1,186 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/opencsgs/csghub-lite/internal/cloud"
+	"github.com/opencsgs/csghub-lite/internal/config"
+	"github.com/opencsgs/csghub-lite/pkg/api"
+)
+
+func TestHandleSettingsReturnsStorageDir(t *testing.T) {
+	s := newTestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	w := httptest.NewRecorder()
+
+	s.handleSettings(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+
+	var resp api.SettingsResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	wantStorage := config.StorageDir(s.cfg.ModelDir, s.cfg.DatasetDir)
+	if resp.StorageDir != wantStorage {
+		t.Fatalf("storage_dir = %q, want %q", resp.StorageDir, wantStorage)
+	}
+	if resp.ModelDir != s.cfg.ModelDir {
+		t.Fatalf("model_dir = %q, want %q", resp.ModelDir, s.cfg.ModelDir)
+	}
+	if resp.DatasetDir != s.cfg.DatasetDir {
+		t.Fatalf("dataset_dir = %q, want %q", resp.DatasetDir, s.cfg.DatasetDir)
+	}
+	if resp.ServerURL != s.cfg.ServerURL || resp.DefaultServerURL != config.DefaultServerURL {
+		t.Fatalf("server URLs = %q/%q, want %q/%q", resp.ServerURL, resp.DefaultServerURL, s.cfg.ServerURL, config.DefaultServerURL)
+	}
+	if resp.AIGatewayURL != cloud.DefaultBaseURL || resp.DefaultAIGatewayURL != cloud.DefaultBaseURL {
+		t.Fatalf("AI Gateway URLs = %q/%q, want default %q", resp.AIGatewayURL, resp.DefaultAIGatewayURL, cloud.DefaultBaseURL)
+	}
+	if resp.CloudProviderName != config.DefaultCloudProviderName || resp.DefaultCloudProviderName != config.DefaultCloudProviderName {
+		t.Fatalf("cloud provider names = %q/%q, want default %q", resp.CloudProviderName, resp.DefaultCloudProviderName, config.DefaultCloudProviderName)
+	}
+}
+
+func TestHandleSettingsUpdateStorageDirUpdatesModelAndDatasetDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	config.Reset()
+
+	s := newTestServer(t)
+	root := filepath.Join(t.TempDir(), "shared-storage")
+
+	body, err := json.Marshal(api.SettingsUpdateRequest{StorageDir: root})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleSettingsUpdate(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+
+	var resp api.SettingsResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	wantModelDir := filepath.Join(root, config.ModelsDir)
+	wantDatasetDir := filepath.Join(root, config.DatasetsDir)
+	if resp.StorageDir != root {
+		t.Fatalf("storage_dir = %q, want %q", resp.StorageDir, root)
+	}
+	if resp.ModelDir != wantModelDir {
+		t.Fatalf("model_dir = %q, want %q", resp.ModelDir, wantModelDir)
+	}
+	if resp.DatasetDir != wantDatasetDir {
+		t.Fatalf("dataset_dir = %q, want %q", resp.DatasetDir, wantDatasetDir)
+	}
+
+	if _, err := os.Stat(wantModelDir); err != nil {
+		t.Fatalf("model dir not created: %v", err)
+	}
+	if _, err := os.Stat(wantDatasetDir); err != nil {
+		t.Fatalf("dataset dir not created: %v", err)
+	}
+}
+
+func TestHandleSettingsUpdateServiceURLs(t *testing.T) {
+	s := newTestServer(t)
+	s.cfg.ServerURL = config.DefaultServerURL
+	s.cfg.Token = "old-token"
+
+	serverURL := " https://opencsg-stg.com "
+	aiGatewayURL := " https://gateway.example.com "
+	cloudProviderName := " OpenCSG "
+	body, err := json.Marshal(api.SettingsUpdateRequest{
+		ServerURL:         &serverURL,
+		AIGatewayURL:      &aiGatewayURL,
+		CloudProviderName: &cloudProviderName,
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleSettingsUpdate(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+	if s.cfg.ServerURL != "https://opencsg-stg.com" {
+		t.Fatalf("ServerURL = %q, want staging URL", s.cfg.ServerURL)
+	}
+	if s.cfg.Token != "" {
+		t.Fatalf("Token = %q, want cleared after server URL change", s.cfg.Token)
+	}
+	if s.cfg.AIGatewayURL != "https://gateway.example.com" {
+		t.Fatalf("AIGatewayURL = %q, want custom gateway", s.cfg.AIGatewayURL)
+	}
+	if s.cfg.CloudProviderName != "OpenCSG" {
+		t.Fatalf("CloudProviderName = %q, want custom provider name", s.cfg.CloudProviderName)
+	}
+	if got := s.cloud.BaseURL(); got != "https://gateway.example.com" {
+		t.Fatalf("cloud base URL = %q, want custom gateway", got)
+	}
+}
+
+func TestHandleSettingsUpdateServiceURLsRestoreDefaults(t *testing.T) {
+	s := newTestServer(t)
+	s.cfg.ServerURL = "https://opencsg-stg.com"
+	s.cfg.AIGatewayURL = "https://gateway.example.com"
+	s.cfg.CloudProviderName = "OpenCSG"
+
+	empty := ""
+	body, err := json.Marshal(api.SettingsUpdateRequest{
+		ServerURL:         &empty,
+		AIGatewayURL:      &empty,
+		CloudProviderName: &empty,
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+
+	s.handleSettingsUpdate(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	}
+
+	var resp api.SettingsResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if s.cfg.ServerURL != config.DefaultServerURL || resp.ServerURL != config.DefaultServerURL {
+		t.Fatalf("server_url = cfg %q resp %q, want %q", s.cfg.ServerURL, resp.ServerURL, config.DefaultServerURL)
+	}
+	if s.cfg.AIGatewayURL != "" || resp.AIGatewayURL != cloud.DefaultBaseURL {
+		t.Fatalf("ai_gateway_url = cfg %q resp %q, want empty/default %q", s.cfg.AIGatewayURL, resp.AIGatewayURL, cloud.DefaultBaseURL)
+	}
+	if s.cfg.CloudProviderName != config.DefaultCloudProviderName || resp.CloudProviderName != config.DefaultCloudProviderName {
+		t.Fatalf("cloud_provider_name = cfg %q resp %q, want %q", s.cfg.CloudProviderName, resp.CloudProviderName, config.DefaultCloudProviderName)
+	}
+	if got := s.cloud.BaseURL(); got != cloud.DefaultBaseURL {
+		t.Fatalf("cloud base URL = %q, want default %q", got, cloud.DefaultBaseURL)
+	}
+}

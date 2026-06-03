@@ -1,0 +1,8 @@
+name = "openclaw-worker"
+description = "Builtin OpenClaw worker template"
+role = "worker"
+runtime_kind = "openclaw_sandbox"
+updated_at = "2026-05-29T03:10:23Z"
+
+[image]
+ref = "opencsg-registry.cn-beijing.cr.aliyuncs.com/opencsghq/openclaw:20260529.2-csgclaw"

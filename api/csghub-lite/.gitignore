@@ -1,0 +1,19 @@
+bin/
+dist/
+coverage.out
+coverage.html
+.DS_Store
+web/node_modules/
+web/dist/
+internal/server/static/*.js
+internal/server/static/*.css
+internal/server/static/*.html
+internal/server/static/*.svg
+internal/server/static/assets/
+design/
+csghub-lite
+# Local secrets (GitLab PAT for scripts/push.sh); never commit
+local/secrets.env
+# llama.cpp CUDA Docker build trees (see scripts/llama-build/README.md)
+scripts/llama-build/work/
+local/llama-build/

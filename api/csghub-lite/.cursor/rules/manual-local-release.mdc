@@ -1,0 +1,11 @@
+---
+description: Publish releases from local builds instead of GitHub Actions
+alwaysApply: true
+---
+
+# Manual Local Release
+
+Canonical rule: `docs/agent-guidelines/release-notes.md`.
+
+Follow that file. Do not add duplicated rule text here; update the canonical
+guideline instead.
